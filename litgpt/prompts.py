@@ -498,9 +498,9 @@ def model_name_to_prompt_style(model_name: str) -> PromptStyle:
         return Gemma()
     if re.search(r"OLMo.*-hf", model_name):
         return OLMo()
-    if re.search(r"Qwen2\.5-Math-.*", model_name):
+    if re.search(r"Qwen2\.5-Math-.*-Instruct", model_name):
         return Qwen2_5_Math()
-    if re.search(r"Qwen2\.5-.*", model_name):
+    if re.search(r"Qwen2\.5-.*-Instruct", model_name):
         return Qwen2_5()
     if re.search(r"QwQ-.*", model_name):
         return QwQ()

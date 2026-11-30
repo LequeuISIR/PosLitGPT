@@ -58,6 +58,7 @@ from litgpt.model import GPT as BaseModel
 from litgpt.model import Block as BaseBlock
 from litgpt.model import CausalSelfAttention as BaseCausalSelfAttention
 from litgpt.model import build_positional_encoding
+from litgpt.pe.como import CoMoFFN, CoMoPositionalEncoding
 from litgpt.scripts.convert_hf_checkpoint import qkv_reassemble
 from litgpt.utils import map_old_state_dict_weights
 
@@ -494,12 +495,36 @@ class GPT(BaseModel):
             bias=config.lm_head_bias,
             use_r=config.lora_head,
         )
-        self.pe = build_positional_encoding(config)
+        self.pe = build_positional_encoding(config, is_root=True)
+        is_como = isinstance(self.pe, CoMoPositionalEncoding)
+        use_shared_como_ffn = is_como and self.pe.como_settings.share_ffn and self.pe.como_settings.enable_ffn
+        if use_shared_como_ffn:
+            como_s = self.pe.como_settings
+            ffn_scale = (
+                como_s.ffn_residual_scale
+                if como_s.ffn_residual_scale is not None
+                else 1.0 / (como_s.orig_max_pos * math.sqrt(max(1, config.n_layer - 1)))
+            )
+            self.shared_como_ffn: CoMoFFN | None = CoMoFFN(
+                como_s.d_pos,
+                config.n_embd,
+                como_s.d_proj,
+                residual_scale=ffn_scale,
+                yarn_scale=como_s.yarn_scale,
+                yarn_rescale_index=como_s.yarn_rescale_index,
+            )
+        else:
+            self.shared_como_ffn = None
         self.transformer = nn.ModuleDict(
             dict(
                 wte=nn.Embedding(config.padded_vocab_size, config.n_embd),
                 h=nn.ModuleList(
-                    Block(config, block_idx, pe=build_positional_encoding(config))
+                    Block(
+                        config,
+                        block_idx,
+                        pe=build_positional_encoding(config, is_root=False),
+                        use_shared_como_ffn=use_shared_como_ffn,
+                    )
                     for block_idx in range(config.n_layer)
                 ),
                 ln_f=config.norm_class(config.n_embd, eps=config.norm_eps),
@@ -507,6 +532,10 @@ class GPT(BaseModel):
         )
         self.mask_cache: torch.Tensor | None = None
         self.max_seq_length = self.config.block_size
+        self.record_como_stats: bool = False
+        self.last_como_p_states: list[torch.Tensor] = []
+        if is_como:
+            self.init_como_weights()
 
     @classmethod
     def from_name(cls, name: str, **kwargs: Any) -> Self:
@@ -526,8 +555,14 @@ class GPT(BaseModel):
 
 
 class Block(BaseBlock):
-    def __init__(self, config: Config, block_idx: int, pe: nn.Module | None = None) -> None:
-        super().__init__(config, block_idx, pe=pe)
+    def __init__(
+        self,
+        config: Config,
+        block_idx: int,
+        pe: nn.Module | None = None,
+        use_shared_como_ffn: bool = False,
+    ) -> None:
+        super().__init__(config, block_idx, pe=pe, use_shared_como_ffn=use_shared_como_ffn)
         self.attn = CausalSelfAttention(config, block_idx, pe=self.pe)
         self.mlp = config.mlp_class(config)
 
@@ -669,3 +704,85 @@ def merge_lora_weights(model: GPT) -> None:
     for module in model.modules():
         if isinstance(module, LoRALinear):
             module.merge()
+
+
+@torch.no_grad()
+def merge_lora_state_dict_into_model(
+    model: nn.Module,
+    lora_state_dict: dict[str, torch.Tensor],
+    lora_config: dict[str, Any],
+) -> int:
+    """Merges compact saved LoRA `(lora_A, lora_B)` tensors directly into a standard `GPT` model in place.
+
+    Computes each low-rank update `(lora_alpha / lora_r) * (B @ A)` in float32 (supporting GQA/MQA/MHA
+    `LoRAQKVLinear` as well as standard `LoRALinear` layers) and adds it to the target `nn.Linear.weight`
+    so downstream evaluation runs with zero inference overhead.
+
+    Returns:
+        Number of linear layers merged.
+    """
+    raw = model._forward_module if hasattr(model, "_forward_module") else model
+    lora_r = int(lora_config["lora_r"])
+    lora_alpha = float(lora_config["lora_alpha"])
+    if lora_r <= 0:
+        return 0
+    scaling = lora_alpha / float(lora_r)
+
+    enable_q = bool(lora_config.get("lora_query", True))
+    enable_k = bool(lora_config.get("lora_key", True))
+    enable_v = bool(lora_config.get("lora_value", True))
+    enable_qkv = (enable_q, enable_k, enable_v)
+
+    pairs: dict[str, dict[str, torch.Tensor]] = {}
+    for key, tensor in lora_state_dict.items():
+        clean_key = key[len("_forward_module.") :] if key.startswith("_forward_module.") else key
+        if clean_key.endswith(".lora_A"):
+            pairs.setdefault(clean_key[: -len(".lora_A")], {})["A"] = tensor
+        elif clean_key.endswith(".lora_B"):
+            pairs.setdefault(clean_key[: -len(".lora_B")], {})["B"] = tensor
+
+    cfg = getattr(raw, "config", None)
+    merged_count = 0
+    for mod_path, ab in pairs.items():
+        if "A" not in ab or "B" not in ab:
+            raise ValueError(f"Incomplete LoRA adapter entry for '{mod_path}': keys={list(ab.keys())}")
+        target = raw.get_submodule(mod_path)
+        target_linear = target.linear if isinstance(target, LoRALinear) else target
+        if not isinstance(target_linear, nn.Linear):
+            raise TypeError(f"Expected nn.Linear at '{mod_path}', got {type(target_linear)}")
+
+        weight = target_linear.weight
+        lora_a = ab["A"].detach().to(device=weight.device, dtype=torch.float32)
+        lora_b = ab["B"].detach().to(device=weight.device, dtype=torch.float32)
+
+        if mod_path.endswith(".attn.qkv") and cfg is not None:
+            n_enabled = sum(enable_qkv)
+            if n_enabled == 0:
+                continue
+            q_size = int(cfg.head_size * cfg.n_head)
+            kv_size = int(cfg.head_size * cfg.n_query_groups)
+            qkv_shapes = [
+                s for s, flag in zip((q_size, kv_size, kv_size), enable_qkv) if flag
+            ]
+            a_chunks = lora_a.chunk(n_enabled, dim=0)
+            b_chunks = lora_b.split(qkv_shapes, dim=0)
+            delta_active = torch.cat([b_c @ a_c for a_c, b_c in zip(a_chunks, b_chunks)], dim=0) * scaling
+            if all(enable_qkv):
+                delta = delta_active
+            else:
+                delta = torch.zeros_like(weight, dtype=torch.float32)
+                lora_ind: list[int] = []
+                if enable_q:
+                    lora_ind.extend(range(0, q_size))
+                if enable_k:
+                    lora_ind.extend(range(q_size, q_size + kv_size))
+                if enable_v:
+                    lora_ind.extend(range(q_size + kv_size, target_linear.out_features))
+                delta.index_copy_(0, torch.tensor(lora_ind, device=weight.device), delta_active)
+        else:
+            delta = (lora_b @ lora_a) * scaling
+
+        weight.data.add_(delta.to(dtype=weight.dtype))
+        merged_count += 1
+
+    return merged_count

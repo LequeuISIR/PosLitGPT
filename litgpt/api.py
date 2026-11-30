@@ -246,7 +246,10 @@ class LLM(torch.nn.Module):
             if checkpoint_dir is not None:
                 checkpoint_path = checkpoint_dir / "lit_model.pth"
                 check_file_size_on_cpu_and_warn(checkpoint_path, fabric.device)
-                load_checkpoint(fabric, model, checkpoint_path)
+                is_como = getattr(config, "pe_type", "standard_rope") == "como"
+                load_checkpoint(fabric, model, checkpoint_path, strict=not is_como)
+                if is_como:
+                    model.init_como_weights()
 
             model = fabric.setup_module(model)
 
@@ -388,7 +391,10 @@ class LLM(torch.nn.Module):
             model.eval()
 
             if self.checkpoint_dir is not None:
-                load_checkpoint(fabric, model, self.checkpoint_dir / "lit_model.pth")
+                is_como = getattr(self.config, "pe_type", "standard_rope") == "como"
+                load_checkpoint(fabric, model, self.checkpoint_dir / "lit_model.pth", strict=not is_como)
+                if is_como:
+                    model.init_como_weights()
 
             model = fabric.setup_module(model)
 
@@ -541,7 +547,12 @@ class LLM(torch.nn.Module):
         else:
             for block in self.model.transformer.h:
                 block.attn.kv_cache.reset_parameters()
+                if getattr(block.attn, "p_cache", None) is not None:
+                    block.attn.p_cache.reset_parameters()
 
+        from litgpt.pe.como import auto_configure_como_yarn
+
+        auto_configure_como_yarn(self.model, max_returned_tokens)
         self.prev_generated_seq_length = max_returned_tokens
         self.model.eval()
 
@@ -850,7 +861,10 @@ class PosLLM(torch.nn.Module):
             if checkpoint_dir is not None:
                 checkpoint_path = checkpoint_dir / "lit_model.pth"
                 check_file_size_on_cpu_and_warn(checkpoint_path, fabric.device)
-                load_checkpoint(fabric, model, checkpoint_path)
+                is_como = getattr(config, "pe_type", "standard_rope") == "como"
+                load_checkpoint(fabric, model, checkpoint_path, strict=not is_como)
+                if is_como:
+                    model.init_como_weights()
 
             model = fabric.setup_module(model)
 
@@ -992,7 +1006,10 @@ class PosLLM(torch.nn.Module):
             model.eval()
 
             if self.checkpoint_dir is not None:
-                load_checkpoint(fabric, model, self.checkpoint_dir / "lit_model.pth")
+                is_como = getattr(self.config, "pe_type", "standard_rope") == "como"
+                load_checkpoint(fabric, model, self.checkpoint_dir / "lit_model.pth", strict=not is_como)
+                if is_como:
+                    model.init_como_weights()
 
             model = fabric.setup_module(model)
 
@@ -1150,7 +1167,12 @@ class PosLLM(torch.nn.Module):
         else:
             for block in self.model.transformer.h:
                 block.attn.kv_cache.reset_parameters()
+                if getattr(block.attn, "p_cache", None) is not None:
+                    block.attn.p_cache.reset_parameters()
 
+        from litgpt.pe.como import auto_configure_como_yarn
+
+        auto_configure_como_yarn(self.model, max_returned_tokens)
         self.prev_generated_seq_length = max_returned_tokens
         self.model.eval()
 

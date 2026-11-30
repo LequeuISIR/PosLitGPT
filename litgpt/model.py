@@ -13,12 +13,20 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as activation_checkpoint
 from typing_extensions import Self
 
 from litgpt.config import Config
 from litgpt.pe import (
     BasePositionalEncoding,
+    CoMoFFN,
+    CoMoIndexing,
+    CoMoMasking,
+    CoMoPositionalEncoding,
+    PCache,
     build_positional_encoding,
+    get_cached_causal_self_masks,
+    try_flex_soft_attention,
 )
 from litgpt.pe import (
     StandardRoPE as StandardRoPE,
@@ -45,12 +53,36 @@ class GPT(nn.Module):
         self.config = config
 
         self.lm_head = nn.Linear(config.n_embd, config.padded_vocab_size, bias=config.lm_head_bias)
-        self.pe = build_positional_encoding(config)
+        self.pe = build_positional_encoding(config, is_root=True)
+        is_como = isinstance(self.pe, CoMoPositionalEncoding)
+        use_shared_como_ffn = is_como and self.pe.como_settings.share_ffn and self.pe.como_settings.enable_ffn
+        if use_shared_como_ffn:
+            como_s = self.pe.como_settings
+            ffn_scale = (
+                como_s.ffn_residual_scale
+                if como_s.ffn_residual_scale is not None
+                else 1.0 / (como_s.orig_max_pos * math.sqrt(max(1, config.n_layer - 1)))
+            )
+            self.shared_como_ffn: CoMoFFN | None = CoMoFFN(
+                como_s.d_pos,
+                config.n_embd,
+                como_s.d_proj,
+                residual_scale=ffn_scale,
+                yarn_scale=como_s.yarn_scale,
+                yarn_rescale_index=como_s.yarn_rescale_index,
+            )
+        else:
+            self.shared_como_ffn = None
         self.transformer = nn.ModuleDict(
             dict(
                 wte=nn.Embedding(config.padded_vocab_size, config.n_embd),
                 h=nn.ModuleList(
-                    Block(config, block_idx, pe=build_positional_encoding(config))
+                    Block(
+                        config,
+                        block_idx,
+                        pe=build_positional_encoding(config, is_root=False),
+                        use_shared_como_ffn=use_shared_como_ffn,
+                    )
                     for block_idx in range(config.n_layer)
                 ),
                 ln_f=config.norm_class(config.n_embd, eps=config.norm_eps),
@@ -58,6 +90,10 @@ class GPT(nn.Module):
         )
         self.mask_cache: torch.Tensor | None = None
         self.max_seq_length = self.config.block_size
+        self.record_como_stats: bool = False
+        self.last_como_p_states: list[torch.Tensor] = []
+        if is_como:
+            self.init_como_weights()
 
     @property
     def cos(self) -> torch.Tensor | None:
@@ -232,22 +268,38 @@ class GPT(nn.Module):
         if self.config.scale_embeddings:
             x = x * torch.tensor(self.config.n_embd**0.5, dtype=x.dtype)
 
+        is_como = isinstance(self.pe, CoMoPositionalEncoding)
+        p: torch.Tensor | None = None
+        if is_como:
+            pos_for_ap = cache_pos if cache_pos is not None else pe_pos
+            p = self.pe.embed_positions(pos_for_ap, seq_len=T, batch_size=idx.size(0), device=idx.device)
+            if self.record_como_stats:
+                self.last_como_p_states = [p.detach().float().cpu()]
+
+        n_blocks = len(self.transformer.h)
         for block_idx, block in enumerate(self.transformer.h):
-            if self.config.rope_indices is not None:
-                x = block(
+            cos_blk = cos[..., self.config.rope_indices[block_idx]] if self.config.rope_indices is not None else cos
+            sin_blk = sin[..., self.config.rope_indices[block_idx]] if self.config.rope_indices is not None else sin
+            if is_como:
+                x, p = block(
                     x,
-                    cos[..., self.config.rope_indices[block_idx]],
-                    sin[..., self.config.rope_indices[block_idx]],
+                    cos_blk,
+                    sin_blk,
                     mask,
                     input_pos=cache_pos,
                     input_pos_maxp1=input_pos_maxp1,
                     cache_pos=cache_pos,
+                    p=p,
+                    shared_como_ffn=self.shared_como_ffn,
+                    record_como_stats=self.record_como_stats,
                 )
+                if self.record_como_stats and p is not None and block_idx < n_blocks - 1:
+                    self.last_como_p_states.append(p.detach().float().cpu())
             else:
                 x = block(
                     x,
-                    cos,
-                    sin,
+                    cos_blk,
+                    sin_blk,
                     mask,
                     input_pos=cache_pos,
                     input_pos_maxp1=input_pos_maxp1,
@@ -264,6 +316,92 @@ class GPT(nn.Module):
             return [clamp_head(self.lm_head(x_i)) for x_i in x.split(lm_head_chunk_size, dim=1)]
         else:
             return clamp_head(self.lm_head(x))  # (B, T, padded_vocab_size)
+
+    @torch.no_grad()
+    def init_como_weights(self, reinit_p_init: bool = False) -> None:
+        """Initializes all CoMo submodules for exact Step-0 identity to standard linear RoPE.
+
+        - Indexing heads W_ind initialized via closed-form OLS on low-frequency AP embeddings.
+        - Semantic-Position SwiGLU output projections W_down zero-initialized.
+        - Masking thresholds tau initialized to tau_init (default 0.0 -> 100% token retention).
+        """
+        if not isinstance(self.pe, CoMoPositionalEncoding) or self.pe.ap_embedding is None:
+            return
+        if self.pe.ap_embedding.delta_p_init.device.type == "meta":
+            return
+
+        self.pe.ap_embedding.reset_p_init(reinit_base=reinit_p_init)
+
+        self.pe.ap_embedding.reset_inv_freq()
+        w_ols = self.pe.ap_embedding.compute_ols_init_weights()
+        for block in self.transformer.h:
+            if getattr(block.attn, "como_indexing", None) is not None:
+                block.attn.como_indexing.reset_inv_freq()
+                block.attn.como_indexing.init_from_ols(w_ols)
+            if getattr(block.attn, "como_masking", None) is not None:
+                block.attn.como_masking.reset_como_parameters()
+            if getattr(block, "como_ffn", None) is not None:
+                block.como_ffn.reset_como_parameters()
+        if self.shared_como_ffn is not None:
+            self.shared_como_ffn.reset_como_parameters()
+
+    def get_como_aux_loss(self) -> torch.Tensor:
+        """Returns the mean differentiable token retention rate L_sparse across all layers and heads."""
+        retentions: list[torch.Tensor] = []
+        for block in self.transformer.h:
+            masking = getattr(block.attn, "como_masking", None)
+            if masking is not None and masking.last_mean_retention is not None:
+                retentions.append(masking.last_mean_retention)
+        if not retentions:
+            return torch.tensor(0.0, device=self.lm_head.weight.device, dtype=torch.float32)
+        return torch.stack(retentions, dim=0).mean()
+
+    def get_como_diagnostics(self) -> dict[str, Any]:
+        """Collects per-layer CoMo diagnostics (indices, p_states, tau, retention rates, mask probs)."""
+        diag: dict[str, Any] = {
+            "indices": [],
+            "p_states": list(self.last_como_p_states),
+            "tau": [],
+            "mean_retention": [],
+            "hard_retention": [],
+            "mask_probs": [],
+        }
+        for block in self.transformer.h:
+            diag["indices"].append(getattr(block.attn, "last_como_indices", None))
+            masking = getattr(block.attn, "como_masking", None)
+            if masking is not None:
+                diag["tau"].append(masking.effective_tau().detach().float().cpu())
+                diag["mean_retention"].append(
+                    masking.last_mean_retention.detach().float().cpu()
+                    if masking.last_mean_retention is not None
+                    else None
+                )
+                diag["hard_retention"].append(
+                    masking.last_hard_retention.detach().float().cpu()
+                    if masking.last_hard_retention is not None
+                    else None
+                )
+                diag["mask_probs"].append(
+                    masking.last_mask_probs.detach().float().cpu() if masking.last_mask_probs is not None else None
+                )
+            else:
+                diag["tau"].append(None)
+                diag["mean_retention"].append(None)
+                diag["hard_retention"].append(None)
+                diag["mask_probs"].append(None)
+        return diag
+
+    def clear_como_state(self) -> None:
+        """Clears cached CoMo runtime tensors (auxiliary retention & diagnostics) to free graph references."""
+        self.last_como_p_states = []
+        for block in self.transformer.h:
+            if hasattr(block.attn, "last_como_indices"):
+                block.attn.last_como_indices = None
+            masking = getattr(block.attn, "como_masking", None)
+            if masking is not None:
+                masking.last_mean_retention = None
+                masking.last_hard_retention = None
+                masking.last_mask_probs = None
 
     @classmethod
     def from_name(cls, name: str, **kwargs: Any) -> Self:
@@ -299,7 +437,12 @@ class GPT(nn.Module):
         if max_seq_length is None:
             max_seq_length = self.max_seq_length
 
-        # initialize the kv cache for all blocks
+        is_como = isinstance(self.pe, CoMoPositionalEncoding)
+        p_dtype = dtype
+        if p_dtype is None and is_como and self.pe.ap_embedding is not None:
+            p_dtype = self.pe.ap_embedding.p_init.dtype
+
+        # initialize the kv cache (and optional CoMo PCache) for all blocks
         for block in self.transformer.h:
             block.attn.kv_cache = block.attn.build_kv_cache(
                 batch_size,
@@ -308,6 +451,14 @@ class GPT(nn.Module):
                 device,
                 dtype,
             )
+            if is_como and getattr(block.attn, "como_masking", None) is not None:
+                block.attn.p_cache = PCache(
+                    batch_size=batch_size,
+                    max_seq_length=max_seq_length,
+                    d_pos=self.pe.como_settings.d_pos,
+                    device=device,
+                    dtype=p_dtype,
+                )
 
         if self.mask_cache is None or self.mask_cache.size(3) != max_seq_length:
             # passing `attn_mask` to SDPA disables the flash implementation. since we only need the mask
@@ -318,6 +469,8 @@ class GPT(nn.Module):
         self.mask_cache = None
         for block in self.transformer.h:
             block.attn.kv_cache = None
+            if hasattr(block.attn, "p_cache"):
+                block.attn.p_cache = None
 
 
 class Block(nn.Module):
@@ -326,6 +479,7 @@ class Block(nn.Module):
         config: Config,
         block_idx: int,
         pe: BasePositionalEncoding | None = None,
+        use_shared_como_ffn: bool = False,
     ) -> None:
         super().__init__()
         if not config.parallel_residual and config.shared_attention_norm:
@@ -335,7 +489,7 @@ class Block(nn.Module):
             )
 
         self.norm_1 = nn.Identity() if not config.norm_1 else config.norm_class(config.n_embd, eps=config.norm_eps)
-        self.pe = pe if pe is not None else build_positional_encoding(config)
+        self.pe = pe if pe is not None else build_positional_encoding(config, is_root=False)
         self.attn = (
             CausalSelfAttention(config, block_idx, pe=self.pe)
             if not config.latent_attention
@@ -356,7 +510,30 @@ class Block(nn.Module):
             config.norm_class(config.n_embd, eps=config.norm_eps) if config.post_mlp_norm else nn.Identity()
         )
 
+        self.como_ffn: CoMoFFN | None = None
+        if (
+            isinstance(self.pe, CoMoPositionalEncoding)
+            and self.pe.como_settings.enable_ffn
+            and not use_shared_como_ffn
+            and block_idx < config.n_layer - 1
+        ):
+            como_s = self.pe.como_settings
+            ffn_scale = (
+                como_s.ffn_residual_scale
+                if como_s.ffn_residual_scale is not None
+                else 1.0 / (como_s.orig_max_pos * math.sqrt(max(1, config.n_layer - 1)))
+            )
+            self.como_ffn = CoMoFFN(
+                como_s.d_pos,
+                config.n_embd,
+                como_s.d_proj,
+                residual_scale=ffn_scale,
+                yarn_scale=como_s.yarn_scale,
+                yarn_rescale_index=como_s.yarn_rescale_index,
+            )
+
         self.config = config
+        self.block_idx = block_idx
 
     def forward(
         self,
@@ -367,7 +544,10 @@ class Block(nn.Module):
         input_pos: torch.Tensor | None = None,
         input_pos_maxp1: int | torch.Tensor | tuple[int, ...] | list[int] | None = None,
         cache_pos: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        p: torch.Tensor | None = None,
+        shared_como_ffn: CoMoFFN | None = None,
+        record_como_stats: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Non-parallel residual       Parallel residual
            ┌─ x                     ┌─ x ──────────────────┐             Note: if `shared_attention_norm` is True,
@@ -401,15 +581,28 @@ class Block(nn.Module):
                 input_pos_maxp1 = int(input_pos_maxp1[0])
 
         x_normed = self.norm_1(x)
-        attention_output = self.attn(
-            x_normed,
-            cos,
-            sin,
-            mask,
-            input_pos=cache_pos,
-            input_pos_maxp1=input_pos_maxp1,
-            cache_pos=cache_pos,
-        )
+        if p is not None:
+            attention_output = self.attn(
+                x_normed,
+                cos,
+                sin,
+                mask,
+                input_pos=cache_pos,
+                input_pos_maxp1=input_pos_maxp1,
+                cache_pos=cache_pos,
+                p=p,
+                record_como_stats=record_como_stats,
+            )
+        else:
+            attention_output = self.attn(
+                x_normed,
+                cos,
+                sin,
+                mask,
+                input_pos=cache_pos,
+                input_pos_maxp1=input_pos_maxp1,
+                cache_pos=cache_pos,
+            )
         attention_output = self.post_attention_norm(attention_output)
 
         if self.config.parallel_residual:
@@ -420,7 +613,14 @@ class Block(nn.Module):
             x = attention_output + x
             x_normed = self.norm_2(x)
 
-        return self.post_mlp_norm(self.mlp(x_normed)) + x
+        x_out = self.post_mlp_norm(self.mlp(x_normed)) + x
+        if p is not None:
+            if self.block_idx < self.config.n_layer - 1:
+                ffn_p = self.como_ffn if self.como_ffn is not None else shared_como_ffn
+                if ffn_p is not None:
+                    p = ffn_p(p, x_normed)
+            return x_out, p
+        return x_out
 
 
 class CausalSelfAttention(nn.Module):
@@ -431,7 +631,7 @@ class CausalSelfAttention(nn.Module):
         pe: BasePositionalEncoding | None = None,
     ) -> None:
         super().__init__()
-        self.pe = pe if pe is not None else build_positional_encoding(config)
+        self.pe = pe if pe is not None else build_positional_encoding(config, is_root=False)
         # key, query and value projections for all heads, but in a batch
         self.qkv = nn.Linear(
             config.n_embd,
@@ -442,6 +642,18 @@ class CausalSelfAttention(nn.Module):
         self.proj = nn.Linear(config.head_size * config.n_head, config.n_embd, bias=config.bias)
         # disabled by default
         self.kv_cache: KVCache | None = None
+        self.p_cache: PCache | None = None
+        self.como_indexing: CoMoIndexing | None = None
+        self.como_masking: CoMoMasking | None = None
+        self.last_como_indices: torch.Tensor | None = None
+        if isinstance(self.pe, CoMoPositionalEncoding):
+            como_s = self.pe.como_settings
+            if como_s.enable_indexing:
+                self.como_indexing = CoMoIndexing(config, como_s)
+            if como_s.enable_masking:
+                n_mask_heads = config.n_query_groups if como_s.gqa_mask_mode == "kv_group" else config.n_head
+                self.como_masking = CoMoMasking(n_mask_heads, como_s)
+
         self.apply_sliding_window_attention = False
         if config.sliding_window_size is not None and config.sliding_window_indices is not None:
             self.apply_sliding_window_attention = config.sliding_window_indices[block_idx]
@@ -478,6 +690,8 @@ class CausalSelfAttention(nn.Module):
         input_pos: torch.Tensor | None = None,
         input_pos_maxp1: int | torch.Tensor | tuple[int, ...] | list[int] | None = None,
         cache_pos: torch.Tensor | None = None,
+        p: torch.Tensor | None = None,
+        record_como_stats: bool = False,
     ) -> torch.Tensor:
         # Notation:
         # - B          | batch size
@@ -519,7 +733,6 @@ class CausalSelfAttention(nn.Module):
         head_size = self.config.head_size
         n_head = self.config.n_head
         n_query_groups = self.config.n_query_groups
-        rope_n_elem = self.config.rope_n_elem
         B, T, C = x.size()  # batch size, sequence length, embedding dimensionality (n_embd)
 
         # Perform a single multiplication operation using a combined QKV matrix to calculate `query`, `key`, and `value`
@@ -558,7 +771,23 @@ class CausalSelfAttention(nn.Module):
             k = self.norm_k(k)
 
         # Unlike standard positional embeddings rotary embeddings must be applied at every layer.
-        q, k = self.pe.apply_rotary(q, k, cos, sin)
+        if self.como_indexing is not None and p is not None:
+            if (
+                self.como_indexing.n_index_heads == n_head
+                and n_query_groups != n_head
+            ):
+                if cache_pos is not None:
+                    raise ValueError(
+                        "CoMo gqa_index_mode='q_head' with KV-cache is not supported for GQA models; "
+                        "use gqa_index_mode='kv_group'."
+                    )
+                q_per_kv = n_head // n_query_groups
+                k = k.repeat_interleave(q_per_kv, dim=1)
+                v = v.repeat_interleave(q_per_kv, dim=1)
+            q, k, como_indices = self.como_indexing(q, k, p)
+            self.last_como_indices = como_indices.detach() if record_como_stats else None
+        else:
+            q, k = self.pe.apply_rotary(q, k, cos, sin)
 
         # Apply kv-cache during inference.
         if cache_pos is not None:
@@ -579,9 +808,11 @@ class CausalSelfAttention(nn.Module):
             # If input_pos_maxp1 is None -> max_seq_length
 
         # Grouped queries: balance the number of heads across all three matrices.
-        # NOTE: flash attention requires it in training mode.
-        # Multi-query: this step can be skipped since there is only 1 head, allowing us to use broadcasting.
-        if n_query_groups != n_head and (cache_pos is None or n_query_groups != 1):
+        # NOTE: when CoMo masking is active, keep `k, v` unexpanded so CUDA FlexAttention can run
+        # native GQA (`enable_gqa=True`, avoiding 3x-7x redundant K/V HBM traffic); SDPA/STE fallbacks
+        # expand `k, v` inside `_como_masked_attention`.
+        como_masking_active = self.como_masking is not None and p is not None
+        if not como_masking_active and k.size(1) != n_head and (cache_pos is None or n_query_groups != 1):
             q_per_kv = n_head // n_query_groups
             k = k.repeat_interleave(q_per_kv, dim=1)  # (B, nh_q, T, hs)
             v = v.repeat_interleave(q_per_kv, dim=1)  # (B, nh_q, T, hs)
@@ -610,16 +841,257 @@ class CausalSelfAttention(nn.Module):
                 sliding_window_mask = sliding_window_mask.view(1, 1, T, T)
                 mask = sliding_window_mask
 
-        # Efficient attention using Flash Attention CUDA kernels.
-        # NOTE: efficient implementation is disabled if `mask` is not None or softcapping is enabled.
-        # ↓ (B, nh, T, hs) @ (B, nh, T, hs).mT --> (B, nh, T, T) @ (B, nh, T, hs) --> (B, nh, T, hs)
-        y = self.scaled_dot_product_attention(q, k, v, mask)
+        # Apply CoMo dynamic masking if enabled
+        if self.como_masking is not None and p is not None:
+            y = self._como_masked_attention(
+                q,
+                k,
+                v,
+                p=p,
+                mask=mask,
+                cache_pos=cache_pos,
+                input_pos_maxp1=input_pos_maxp1,
+                record_como_stats=record_como_stats,
+            )
+        else:
+            # Efficient attention using Flash Attention CUDA kernels.
+            # NOTE: efficient implementation is disabled if `mask` is not None or softcapping is enabled.
+            # ↓ (B, nh, T, hs) @ (B, nh, T, hs).mT --> (B, nh, T, T) @ (B, nh, T, hs) --> (B, nh, T, hs)
+            y = self.scaled_dot_product_attention(q, k, v, mask)
 
         # Re-assemble all head outputs side by side.
         y = y.reshape(B, T, head_size * n_head)
 
         # Output projection.
         return self.proj(y)  # (B, T, C)
+
+    def _como_soft_mask_only(
+        self,
+        p: torch.Tensor,
+        p_k: torch.Tensor,
+        causal_bool: torch.Tensor,
+        is_self_token: torch.Tensor,
+        record_como_stats: bool,
+        compute_dtype: torch.dtype,
+        allow_compile: bool = True,
+        is_standard_causal: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Checkpointable CoMoMasking soft log-bias generator returning `(log_bias, mean_ret)`."""
+        assert self.como_masking is not None
+        log_bias, _ = self.como_masking(
+            p_q=p,
+            p_k=p_k,
+            causal_bool=causal_bool,
+            is_self_token=is_self_token,
+            record_stats=record_como_stats,
+            compute_dtype=compute_dtype,
+            allow_compile=allow_compile,
+            is_standard_causal=is_standard_causal,
+        )
+        mean_ret = self.como_masking.last_mean_retention
+        assert mean_ret is not None
+        return log_bias, mean_ret
+
+    def _como_masked_attention_core(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        p: torch.Tensor,
+        p_k: torch.Tensor,
+        mask: torch.Tensor | None,
+        causal_bool: torch.Tensor,
+        is_self_token: torch.Tensor,
+        record_como_stats: bool,
+        allow_compile: bool = True,
+        is_standard_causal: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pure attention + CoMo masking subgraph (checkpointable so O(T^2) buffers don't stack across layers)."""
+        assert self.como_masking is not None
+        if k.size(1) != q.size(1):
+            q_per_kv = q.size(1) // k.size(1)
+            k = k.repeat_interleave(q_per_kv, dim=1)
+            v = v.repeat_interleave(q_per_kv, dim=1)
+
+        como_mask, _ = self.como_masking(
+            p_q=p,
+            p_k=p_k,
+            causal_bool=causal_bool,
+            is_self_token=is_self_token,
+            record_stats=record_como_stats,
+            compute_dtype=q.dtype,
+            allow_compile=allow_compile,
+            is_standard_causal=is_standard_causal,
+        )
+        mean_ret = self.como_masking.last_mean_retention
+        assert mean_ret is not None
+
+        if como_mask.size(1) != q.size(1):
+            como_mask = como_mask.repeat_interleave(q.size(1) // como_mask.size(1), dim=1)
+
+        mode = self.como_masking.settings.mask_mode
+        if mode == "hard":
+            combined_bool = causal_bool & como_mask
+            if mask is not None and mask.dtype != torch.bool:
+                combined_mask = mask.masked_fill(~combined_bool, float("-inf"))
+            else:
+                combined_mask = combined_bool
+            return self.scaled_dot_product_attention(q, k, v, combined_mask), mean_ret
+
+        if mode == "soft":
+            # `como_mask` is already additive `log_bias = logsigmoid((s - tau) / T)` with 0.0 on self-tokens
+            if mask is not None and mask.dtype != torch.bool:
+                attn_mask = (mask.float() + como_mask.float()).to(dtype=q.dtype)
+            else:
+                attn_mask = como_mask.masked_fill(~causal_bool, float("-inf")).to(dtype=q.dtype)
+            return self.scaled_dot_product_attention(q, k, v, attn_mask), mean_ret
+
+        # mode == "ste": post-softmax multiplicative STE gating
+        # Exact mathematical equivalence to hard masking in forward pass with clean bounded backward gradients.
+        scale = 1.0 / math.sqrt(self.config.attention_scores_scalar or self.config.head_size)
+        scale = scale * self.mscale * self.mscale
+
+        scores = (q @ k.mT) * scale
+        if self.config.attention_logit_softcapping is not None:
+            scores = do_softcapping(scores, self.config.attention_logit_softcapping)
+
+        if mask is not None and mask.dtype != torch.bool:
+            scores = scores + mask
+        else:
+            scores = scores.masked_fill(~causal_bool, float("-inf"))
+
+        probs = F.softmax(scores, dim=-1, dtype=torch.float32)
+        gated = probs * como_mask.float()
+        probs = (gated / gated.sum(dim=-1, keepdim=True).clamp_min(1e-6)).to(dtype=q.dtype)
+        y = probs @ v
+        return y.transpose(1, 2), mean_ret
+
+    def _como_masked_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        p: torch.Tensor,
+        mask: torch.Tensor | None,
+        cache_pos: torch.Tensor | None,
+        input_pos_maxp1: int | None,
+        record_como_stats: bool,
+    ) -> torch.Tensor:
+        """Executes CoMo bilinear positional masking and attention (FlexAttention soft, SDPA soft/hard, or STE)."""
+        assert self.como_masking is not None
+        B, _, T_q, _ = q.shape
+        T_k = k.size(2)
+
+        if cache_pos is not None:
+            if not isinstance(self.p_cache, PCache):
+                raise TypeError("You need to call `gpt.set_kv_cache()` before cached decoding with CoMo masking.")
+            p_all = self.p_cache(cache_pos, p)
+            if input_pos_maxp1 is not None:
+                p_all = p_all[:, :input_pos_maxp1, :]
+            p_k = p_all
+        else:
+            p_k = p
+
+        # Build (or fetch cached) causal validity boolean mask and self-token indicator (k == n)
+        if mask is None:
+            causal_bool, is_self_token = get_cached_causal_self_masks(T_q, T_k, q.device)
+        else:
+            causal_bool = mask if mask.dtype == torch.bool else (mask > -1e4)
+            if cache_pos is not None:
+                key_pos = torch.arange(T_k, device=q.device)
+                if cache_pos.dim() == 1:
+                    q_pos = cache_pos.view(1, 1, T_q, 1)
+                else:
+                    q_pos = cache_pos.view(B, 1, T_q, 1)
+                is_self_token = key_pos.view(1, 1, 1, T_k) == q_pos
+            else:
+                is_self_token = torch.eye(T_q, T_k, device=q.device, dtype=torch.bool).view(1, 1, T_q, T_k)
+
+        is_standard_causal = (mask is None) and (T_q == T_k)
+        settings = self.como_masking.settings
+        # Fast CUDA FlexAttention path for annealed soft masking (no O(T^2) scores/probs in HBM,
+        # skips upper causal triangle, uses native GQA on unexpanded k/v, and avoids double attention compute).
+        if (
+            settings.mask_mode == "soft"
+            and settings.use_flex_attention
+            and mask is None
+            and q.is_cuda
+            and self.config.attention_logit_softcapping is None
+        ):
+            if self.training and torch.is_grad_enabled() and settings.checkpoint_masking:
+                log_bias, mean_ret = activation_checkpoint(
+                    self._como_soft_mask_only,
+                    p,
+                    p_k,
+                    causal_bool,
+                    is_self_token,
+                    record_como_stats,
+                    q.dtype,
+                    False,
+                    is_standard_causal,
+                    use_reentrant=False,
+                )
+                self.como_masking.last_mean_retention = mean_ret
+            else:
+                log_bias, _ = self._como_soft_mask_only(
+                    p,
+                    p_k,
+                    causal_bool,
+                    is_self_token,
+                    record_como_stats,
+                    q.dtype,
+                    allow_compile=True,
+                    is_standard_causal=is_standard_causal,
+                )
+
+            scale = 1.0 / math.sqrt(self.config.attention_scores_scalar or self.config.head_size)
+            scale = scale * self.mscale * self.mscale
+            y_flex = try_flex_soft_attention(q, k, v, log_bias, scale=scale)
+            if y_flex is not None:
+                return y_flex
+
+            # Graceful runtime fallback to SDPA if FlexAttention is unavailable on this GPU/PyTorch build
+            if k.size(1) != q.size(1):
+                q_per_kv = q.size(1) // k.size(1)
+                k = k.repeat_interleave(q_per_kv, dim=1)
+                v = v.repeat_interleave(q_per_kv, dim=1)
+            if log_bias.size(1) != q.size(1):
+                log_bias = log_bias.repeat_interleave(q.size(1) // log_bias.size(1), dim=1)
+            attn_mask = log_bias.masked_fill(~causal_bool, float("-inf")).to(dtype=q.dtype)
+            return self.scaled_dot_product_attention(q, k, v, attn_mask)
+
+        if self.training and torch.is_grad_enabled() and settings.checkpoint_masking:
+            y, mean_ret = activation_checkpoint(
+                self._como_masked_attention_core,
+                q,
+                k,
+                v,
+                p,
+                p_k,
+                mask,
+                causal_bool,
+                is_self_token,
+                record_como_stats,
+                False,
+                is_standard_causal,
+                use_reentrant=False,
+            )
+            self.como_masking.last_mean_retention = mean_ret
+            return y
+
+        y, _ = self._como_masked_attention_core(
+            q,
+            k,
+            v,
+            p,
+            p_k,
+            mask,
+            causal_bool,
+            is_self_token,
+            record_como_stats,
+            is_standard_causal=is_standard_causal,
+        )
+        return y
 
     def scaled_dot_product_attention(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor | None = None
